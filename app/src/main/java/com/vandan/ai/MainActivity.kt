@@ -47,7 +47,7 @@ class MainActivity : Activity() {
         private const val PREFS = "vandan_prefs"
         private const val KEY_API = "gemini_api_key"
         private const val KEY_MODEL = "gemini_model"
-        private const val DEFAULT_MODEL = "gemini-3.8-flash"
+        private const val DEFAULT_MODEL = "gemini-4-hydrogen"
     }
 
     private val systemPrompt = """
@@ -266,17 +266,30 @@ class MainActivity : Activity() {
     }
 
     private fun initTts() {
-        tts = TextToSpeech(this) { status ->
+        tts = TextToSpeech(this, { status ->
             if (status == TextToSpeech.SUCCESS) {
-                var res = tts?.setLanguage(Locale("mr", "IN"))
-                if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    res = tts?.setLanguage(Locale("hi", "IN"))
+                setupTtsLocale()
+            } else {
+                tts = TextToSpeech(this) { fallbackStatus ->
+                    if (fallbackStatus == TextToSpeech.SUCCESS) {
+                        setupTtsLocale()
+                    }
                 }
-                tts?.setSpeechRate(0.88f)
-                tts?.setPitch(0.95f)
-                isTtsReady = true
             }
+        }, "com.google.android.tts")
+    }
+
+    private fun setupTtsLocale() {
+        var res = tts?.setLanguage(Locale("mr", "IN"))
+        if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+            res = tts?.setLanguage(Locale("hi", "IN"))
         }
+        if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+            tts?.setLanguage(Locale.getDefault())
+        }
+        tts?.setSpeechRate(0.88f)
+        tts?.setPitch(0.95f)
+        isTtsReady = true
     }
 
     private fun speakText(rawText: String) {
@@ -363,12 +376,18 @@ class MainActivity : Activity() {
             put("role", "user")
             put("parts", JSONArray().put(JSONObject().put("text", userText)))
         }
-        history.put(userTurn)
+
+        val contentsPayload = JSONArray()
+        val startIdx = if (history.length() > 18) history.length() - 18 else 0
+        for (i in startIdx until history.length()) {
+            contentsPayload.put(history.getJSONObject(i))
+        }
+        contentsPayload.put(userTurn)
 
         val model = getSavedModel()
 
         Thread {
-            val result = callGeminiWithFallback(apiKey, model)
+            val result = callGeminiWithFallback(apiKey, model, contentsPayload)
             runOnUiThread {
                 statusText.visibility = View.GONE
                 if (result.first) {
@@ -377,6 +396,7 @@ class MainActivity : Activity() {
                         put("role", "model")
                         put("parts", JSONArray().put(JSONObject().put("text", reply)))
                     }
+                    history.put(userTurn)
                     history.put(modelTurn)
                     addMessage(false, reply)
                     speakText(reply)
@@ -387,23 +407,49 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private fun callGeminiWithFallback(apiKey: String, preferredModel: String): Pair<Boolean, String> {
-        val firstTry = callGemini(apiKey, preferredModel)
-        if (!firstTry.first && preferredModel != "gemini-3.5-flash-lite" &&
-            (firstTry.second.contains("404") || firstTry.second.contains("503"))
-        ) {
-            return callGemini(apiKey, "gemini-3.5-flash-lite")
+    private fun callGeminiWithFallback(
+        apiKey: String,
+        preferredModel: String,
+        contentsPayload: JSONArray
+    ): Pair<Boolean, String> {
+        val models = listOf(
+            preferredModel,
+            "gemini-4-hydrogen",
+            "gemini-3.5-flash-lite",
+            "gemini-3.7-flash",
+            "gemini-3.8-flash"
+        ).distinct()
+
+        var lastError = "नेटवर्क त्रुटी"
+        for (m in models) {
+            val attempt = callGemini(apiKey, m, contentsPayload)
+            if (attempt.first) {
+                return attempt
+            }
+            lastError = attempt.second
+            val retryable = lastError.contains("503") ||
+                lastError.contains("429") ||
+                lastError.contains("404") ||
+                lastError.contains("500") ||
+                lastError.contains("timeout", ignoreCase = true)
+            if (!retryable) {
+                return attempt
+            }
         }
-        return firstTry
+        return Pair(false, lastError)
     }
 
-    private fun callGemini(apiKey: String, model: String): Pair<Boolean, String> {
+    private fun callGemini(
+        apiKey: String,
+        model: String,
+        contentsPayload: JSONArray
+    ): Pair<Boolean, String> {
         return try {
             val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 20000
-                readTimeout = 30000
+                readTimeout = 45000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
                 setRequestProperty("x-goog-api-key", apiKey)
@@ -413,7 +459,7 @@ class MainActivity : Activity() {
                 put("systemInstruction", JSONObject().apply {
                     put("parts", JSONArray().put(JSONObject().put("text", systemPrompt)))
                 })
-                put("contents", history)
+                put("contents", contentsPayload)
             }
 
             OutputStreamWriter(conn.outputStream, "UTF-8").use { writer ->
@@ -467,7 +513,7 @@ class MainActivity : Activity() {
         }
 
         val modelLabel = TextView(this).apply {
-            text = "\nAI मॉडेल (असल्यास बदलू शकता):"
+            text = "\nप्राथमिक AI मॉडेल (अडचण आल्यास ऑटो-बॅकअप चालेल):"
             textSize = 12f
         }
 
